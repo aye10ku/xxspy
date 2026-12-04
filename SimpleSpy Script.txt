@@ -1,0 +1,762 @@
+-- Xxspy / SimpleSpy: Remote Logger, Dex Explorer & Code Runner (No TextLabels)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+if PlayerGui:FindFirstChild("Xxspy") then
+	PlayerGui.Xxspy:Destroy()
+end
+
+-- State
+local isPaused = false
+local lastCopiedString = ""
+local selectedLogEntry = nil
+local selectedExplorerInstance = nil
+local logCount = 0
+local currentActiveTab = "Spy"
+local ignoredRemotes = {}
+local hookedRemotes = {}
+
+-- Serialization Helpers
+local function serializeValue(val, depth)
+	depth = depth or 0
+	if depth > 3 then return "{...}" end
+
+	local t = typeof(val)
+	if t == "string" then
+		return string.format("%q", val)
+	elseif t == "Instance" then
+		return "game." .. val:GetFullName()
+	elseif t == "table" then
+		local parts = {}
+		for k, v in pairs(val) do
+			table.insert(parts, "[" .. serializeValue(k, depth + 1) .. "] = " .. serializeValue(v, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "Vector3" then
+		return string.format("Vector3.new(%.2f, %.2f, %.2f)", val.X, val.Y, val.Z)
+	elseif t == "CFrame" then
+		return string.format("CFrame.new(%.2f, %.2f, %.2f)", val.X, val.Y, val.Z)
+	elseif t == "UDim2" then
+		return string.format("UDim2.new(%.2f, %d, %.2f, %d)", val.X.Scale, val.X.Offset, val.Y.Scale, val.Y.Offset)
+	elseif t == "Color3" then
+		return string.format("Color3.fromRGB(%d, %d, %d)", math.round(val.R * 255), math.round(val.G * 255), math.round(val.B * 255))
+	elseif t == "BrickColor" then
+		return string.format("BrickColor.new(%q)", val.Name)
+	elseif t == "EnumItem" then
+		return tostring(val)
+	else
+		return tostring(val)
+	end
+end
+
+local function formatArgs(...)
+	local args = table.pack(...)
+	local formatted = {}
+	for i = 1, args.n do
+		table.insert(formatted, serializeValue(args[i]))
+	end
+	return table.concat(formatted, ", "), args
+end
+
+local function buildRemoteCallScript(entry)
+	if not entry then return "" end
+	local path = "game." .. entry.remote:GetFullName()
+	local method = entry.remote:IsA("RemoteFunction") and "InvokeServer" or "FireServer"
+	local argsPart = entry.argsString ~= "" and entry.argsString or ""
+
+	return table.concat({
+		"-- SimpleSpy-style generated call from Xxspy",
+		string.format("local remote = %s", path),
+		string.format("remote:%s(%s)", method, argsPart),
+	}, "\n")
+end
+
+-- Build Default Roblox UI
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "Xxspy"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = PlayerGui
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 650, 0, 400)
+MainFrame.Position = UDim2.new(0.5, -325, 0.5, -200)
+MainFrame.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+MainFrame.BorderSizePixel = 1
+MainFrame.BorderColor3 = Color3.fromRGB(25, 25, 25)
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+
+-- Top Bar (Buttons only, no TextLabels)
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 26)
+TopBar.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+TopBar.BorderSizePixel = 0
+TopBar.Parent = MainFrame
+
+local SpyTabBtn = Instance.new("TextButton")
+SpyTabBtn.Name = "SpyTabBtn"
+SpyTabBtn.Size = UDim2.new(0, 65, 0, 22)
+SpyTabBtn.Position = UDim2.new(0, 6, 0, 2)
+SpyTabBtn.Text = "Spy"
+SpyTabBtn.Font = Enum.Font.SourceSansBold
+SpyTabBtn.TextSize = 14
+SpyTabBtn.Parent = TopBar
+
+local DexTabBtn = Instance.new("TextButton")
+DexTabBtn.Name = "DexTabBtn"
+DexTabBtn.Size = UDim2.new(0, 65, 0, 22)
+DexTabBtn.Position = UDim2.new(0, 76, 0, 2)
+DexTabBtn.Text = "Dex"
+DexTabBtn.Font = Enum.Font.SourceSansBold
+DexTabBtn.TextSize = 14
+DexTabBtn.Parent = TopBar
+
+local CodeTabBtn = Instance.new("TextButton")
+CodeTabBtn.Name = "CodeTabBtn"
+CodeTabBtn.Size = UDim2.new(0, 65, 0, 22)
+CodeTabBtn.Position = UDim2.new(0, 146, 0, 2)
+CodeTabBtn.Text = "Code"
+CodeTabBtn.Font = Enum.Font.SourceSansBold
+CodeTabBtn.TextSize = 14
+CodeTabBtn.Parent = TopBar
+
+local CloseButton = Instance.new("TextButton")
+CloseButton.Name = "CloseButton"
+CloseButton.Size = UDim2.new(0, 26, 0, 26)
+CloseButton.Position = UDim2.new(1, -26, 0, 0)
+CloseButton.Text = "X"
+CloseButton.Font = Enum.Font.SourceSansBold
+CloseButton.TextSize = 14
+CloseButton.Parent = TopBar
+
+local MinimizeButton = Instance.new("TextButton")
+MinimizeButton.Name = "MinimizeButton"
+MinimizeButton.Size = UDim2.new(0, 26, 0, 26)
+MinimizeButton.Position = UDim2.new(1, -52, 0, 0)
+MinimizeButton.Text = "_"
+MinimizeButton.Font = Enum.Font.SourceSansBold
+MinimizeButton.TextSize = 14
+MinimizeButton.Parent = TopBar
+
+-- Spy Tab
+local SpyPage = Instance.new("Frame")
+SpyPage.Name = "SpyPage"
+SpyPage.Size = UDim2.new(1, 0, 1, -26)
+SpyPage.Position = UDim2.new(0, 0, 0, 26)
+SpyPage.BackgroundTransparency = 1
+SpyPage.Parent = MainFrame
+
+local RemoteSearchBox = Instance.new("TextBox")
+RemoteSearchBox.Name = "RemoteSearchBox"
+RemoteSearchBox.Size = UDim2.new(0, 230, 0, 24)
+RemoteSearchBox.Position = UDim2.new(0, 3, 0, 3)
+RemoteSearchBox.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+RemoteSearchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+RemoteSearchBox.PlaceholderText = "Search logged remotes..."
+RemoteSearchBox.Font = Enum.Font.SourceSans
+RemoteSearchBox.TextSize = 14
+RemoteSearchBox.Text = ""
+RemoteSearchBox.ClearTextOnFocus = false
+RemoteSearchBox.Parent = SpyPage
+
+local LogList = Instance.new("ScrollingFrame")
+LogList.Name = "LogList"
+LogList.Size = UDim2.new(0, 230, 1, -33)
+LogList.Position = UDim2.new(0, 3, 0, 30)
+LogList.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+LogList.BorderSizePixel = 1
+LogList.ScrollBarThickness = 6
+LogList.CanvasSize = UDim2.new(0, 0, 0, 0)
+LogList.Parent = SpyPage
+
+local ListLayout = Instance.new("UIListLayout")
+ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ListLayout.Padding = UDim.new(0, 2)
+ListLayout.Parent = LogList
+
+local SpyCodeBox = Instance.new("TextBox")
+SpyCodeBox.Name = "SpyCodeBox"
+SpyCodeBox.Size = UDim2.new(1, -240, 1, -74)
+SpyCodeBox.Position = UDim2.new(0, 237, 0, 3)
+SpyCodeBox.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+SpyCodeBox.TextColor3 = Color3.fromRGB(230, 230, 230)
+SpyCodeBox.TextXAlignment = Enum.TextXAlignment.Left
+SpyCodeBox.TextYAlignment = Enum.TextYAlignment.Top
+SpyCodeBox.Font = Enum.Font.Code
+SpyCodeBox.TextSize = 13
+SpyCodeBox.MultiLine = true
+SpyCodeBox.ClearTextOnFocus = false
+SpyCodeBox.TextEditable = true
+SpyCodeBox.TextWrapped = true
+SpyCodeBox.Text = "-- SimpleSpy mode active in Xxspy.\n-- Select a remote event on the left to inspect its generated call."
+SpyCodeBox.Parent = SpyPage
+
+local SpyRow1 = Instance.new("Frame")
+SpyRow1.Name = "SpyRow1"
+SpyRow1.Size = UDim2.new(1, -240, 0, 30)
+SpyRow1.Position = UDim2.new(0, 237, 1, -67)
+SpyRow1.BackgroundTransparency = 1
+SpyRow1.Parent = SpyPage
+
+local CopyCallBtn = Instance.new("TextButton")
+CopyCallBtn.Name = "CopyCallBtn"
+CopyCallBtn.Size = UDim2.new(0.32, 0, 1, 0)
+CopyCallBtn.Position = UDim2.new(0, 0, 0, 0)
+CopyCallBtn.Text = "Copy Call"
+CopyCallBtn.Font = Enum.Font.SourceSans
+CopyCallBtn.TextSize = 14
+CopyCallBtn.Parent = SpyRow1
+
+local CopyPathBtn = Instance.new("TextButton")
+CopyPathBtn.Name = "CopyPathBtn"
+CopyPathBtn.Size = UDim2.new(0.32, 0, 1, 0)
+CopyPathBtn.Position = UDim2.new(0.34, 0, 0, 0)
+CopyPathBtn.Text = "Copy Path"
+CopyPathBtn.Font = Enum.Font.SourceSans
+CopyPathBtn.TextSize = 14
+CopyPathBtn.Parent = SpyRow1
+
+local CopyStrBtn = Instance.new("TextButton")
+CopyStrBtn.Name = "CopyStrBtn"
+CopyStrBtn.Size = UDim2.new(0.32, 0, 1, 0)
+CopyStrBtn.Position = UDim2.new(0.68, 0, 0, 0)
+CopyStrBtn.Text = "Copy String"
+CopyStrBtn.Font = Enum.Font.SourceSans
+CopyStrBtn.TextSize = 14
+CopyStrBtn.Parent = SpyRow1
+
+local SpyRow2 = Instance.new("Frame")
+SpyRow2.Name = "SpyRow2"
+SpyRow2.Size = UDim2.new(1, -240, 0, 30)
+SpyRow2.Position = UDim2.new(0, 237, 1, -34)
+SpyRow2.BackgroundTransparency = 1
+SpyRow2.Parent = SpyPage
+
+local IgnoreRemoteBtn = Instance.new("TextButton")
+IgnoreRemoteBtn.Name = "IgnoreRemoteBtn"
+IgnoreRemoteBtn.Size = UDim2.new(0.32, 0, 1, 0)
+IgnoreRemoteBtn.Position = UDim2.new(0, 0, 0, 0)
+IgnoreRemoteBtn.Text = "Ignore Remote"
+IgnoreRemoteBtn.Font = Enum.Font.SourceSans
+IgnoreRemoteBtn.TextSize = 14
+IgnoreRemoteBtn.Parent = SpyRow2
+
+local PauseBtn = Instance.new("TextButton")
+PauseBtn.Name = "PauseBtn"
+PauseBtn.Size = UDim2.new(0.32, 0, 1, 0)
+PauseBtn.Position = UDim2.new(0.34, 0, 0, 0)
+PauseBtn.Text = "Pause"
+PauseBtn.Font = Enum.Font.SourceSans
+PauseBtn.TextSize = 14
+PauseBtn.Parent = SpyRow2
+
+local ClearSpyBtn = Instance.new("TextButton")
+ClearSpyBtn.Name = "ClearSpyBtn"
+ClearSpyBtn.Size = UDim2.new(0.32, 0, 1, 0)
+ClearSpyBtn.Position = UDim2.new(0.68, 0, 0, 0)
+ClearSpyBtn.Text = "Clear Logs"
+ClearSpyBtn.Font = Enum.Font.SourceSans
+ClearSpyBtn.TextSize = 14
+ClearSpyBtn.Parent = SpyRow2
+
+-- Dex Tab
+local DexPage = Instance.new("Frame")
+DexPage.Name = "DexPage"
+DexPage.Size = UDim2.new(1, 0, 1, -26)
+DexPage.Position = UDim2.new(0, 0, 0, 26)
+DexPage.BackgroundTransparency = 1
+DexPage.Visible = false
+DexPage.Parent = MainFrame
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Name = "SearchBox"
+SearchBox.Size = UDim2.new(0, 270, 0, 24)
+SearchBox.Position = UDim2.new(0, 3, 0, 3)
+SearchBox.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+SearchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+SearchBox.PlaceholderText = "Filter instances by name..."
+SearchBox.Font = Enum.Font.SourceSans
+SearchBox.TextSize = 14
+SearchBox.Text = ""
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = DexPage
+
+local ExplorerTree = Instance.new("ScrollingFrame")
+ExplorerTree.Name = "ExplorerTree"
+ExplorerTree.Size = UDim2.new(0, 270, 1, -33)
+ExplorerTree.Position = UDim2.new(0, 3, 0, 30)
+ExplorerTree.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+ExplorerTree.BorderSizePixel = 1
+ExplorerTree.ScrollBarThickness = 6
+ExplorerTree.CanvasSize = UDim2.new(0, 0, 0, 0)
+ExplorerTree.Parent = DexPage
+
+local TreeLayout = Instance.new("UIListLayout")
+TreeLayout.SortOrder = Enum.SortOrder.LayoutOrder
+TreeLayout.Padding = UDim.new(0, 1)
+TreeLayout.Parent = ExplorerTree
+
+local PropertiesBox = Instance.new("TextBox")
+PropertiesBox.Name = "PropertiesBox"
+PropertiesBox.Size = UDim2.new(1, -280, 1, -40)
+PropertiesBox.Position = UDim2.new(0, 277, 0, 3)
+PropertiesBox.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+PropertiesBox.TextColor3 = Color3.fromRGB(230, 230, 230)
+PropertiesBox.TextXAlignment = Enum.TextXAlignment.Left
+PropertiesBox.TextYAlignment = Enum.TextYAlignment.Top
+PropertiesBox.Font = Enum.Font.Code
+PropertiesBox.TextSize = 13
+PropertiesBox.MultiLine = true
+PropertiesBox.ClearTextOnFocus = false
+PropertiesBox.TextEditable = false
+PropertiesBox.TextWrapped = true
+PropertiesBox.Text = "-- Dex Explorer: Tap an instance on the left to inspect."
+PropertiesBox.Parent = DexPage
+
+local DexCopyPathBtn = Instance.new("TextButton")
+DexCopyPathBtn.Name = "DexCopyPathBtn"
+DexCopyPathBtn.Size = UDim2.new(0, 175, 0, 30)
+DexCopyPathBtn.Position = UDim2.new(0, 277, 1, -34)
+DexCopyPathBtn.Text = "Copy Instance Str"
+DexCopyPathBtn.Font = Enum.Font.SourceSans
+DexCopyPathBtn.TextSize = 14
+DexCopyPathBtn.Parent = DexPage
+
+local DexRefreshBtn = Instance.new("TextButton")
+DexRefreshBtn.Name = "DexRefreshBtn"
+DexRefreshBtn.Size = UDim2.new(0, 175, 0, 30)
+DexRefreshBtn.Position = UDim2.new(0, 460, 1, -34)
+DexRefreshBtn.Text = "Refresh Tree"
+DexRefreshBtn.Font = Enum.Font.SourceSans
+DexRefreshBtn.TextSize = 14
+DexRefreshBtn.Parent = DexPage
+
+-- Code Tab
+local CodePage = Instance.new("Frame")
+CodePage.Name = "CodePage"
+CodePage.Size = UDim2.new(1, 0, 1, -26)
+CodePage.Position = UDim2.new(0, 0, 0, 26)
+CodePage.BackgroundTransparency = 1
+CodePage.Visible = false
+CodePage.Parent = MainFrame
+
+local RunnerEditorBox = Instance.new("TextBox")
+RunnerEditorBox.Name = "RunnerEditorBox"
+RunnerEditorBox.Size = UDim2.new(1, -10, 0.62, -6)
+RunnerEditorBox.Position = UDim2.new(0, 5, 0, 4)
+RunnerEditorBox.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+RunnerEditorBox.TextColor3 = Color3.fromRGB(240, 240, 240)
+RunnerEditorBox.TextXAlignment = Enum.TextXAlignment.Left
+RunnerEditorBox.TextYAlignment = Enum.TextYAlignment.Top
+RunnerEditorBox.Font = Enum.Font.Code
+RunnerEditorBox.TextSize = 13
+RunnerEditorBox.MultiLine = true
+RunnerEditorBox.ClearTextOnFocus = false
+RunnerEditorBox.TextEditable = true
+RunnerEditorBox.TextWrapped = true
+RunnerEditorBox.Text = "-- Paste code here or tap 'Use Copied' to load copied code.\nprint('Xxspy Code tab ready!')"
+RunnerEditorBox.Parent = CodePage
+
+local RunnerConsoleBox = Instance.new("TextBox")
+RunnerConsoleBox.Name = "RunnerConsoleBox"
+RunnerConsoleBox.Size = UDim2.new(1, -10, 0.38, -42)
+RunnerConsoleBox.Position = UDim2.new(0, 5, 0.62, 0)
+RunnerConsoleBox.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+RunnerConsoleBox.TextColor3 = Color3.fromRGB(200, 220, 200)
+RunnerConsoleBox.TextXAlignment = Enum.TextXAlignment.Left
+RunnerConsoleBox.TextYAlignment = Enum.TextYAlignment.Top
+RunnerConsoleBox.Font = Enum.Font.Code
+RunnerConsoleBox.TextSize = 12
+RunnerConsoleBox.MultiLine = true
+RunnerConsoleBox.ClearTextOnFocus = false
+RunnerConsoleBox.TextEditable = false
+RunnerConsoleBox.TextWrapped = true
+RunnerConsoleBox.Text = "-- Execution output will appear here."
+RunnerConsoleBox.Parent = CodePage
+
+local CodeButtonBar = Instance.new("Frame")
+CodeButtonBar.Name = "CodeButtonBar"
+CodeButtonBar.Size = UDim2.new(1, -10, 0, 30)
+CodeButtonBar.Position = UDim2.new(0, 5, 1, -34)
+CodeButtonBar.BackgroundTransparency = 1
+CodeButtonBar.Parent = CodePage
+
+local RunCodeBtn = Instance.new("TextButton")
+RunCodeBtn.Name = "RunCodeBtn"
+RunCodeBtn.Size = UDim2.new(0.24, 0, 1, 0)
+RunCodeBtn.Position = UDim2.new(0, 0, 0, 0)
+RunCodeBtn.Text = "Run Code"
+RunCodeBtn.Font = Enum.Font.SourceSansBold
+RunCodeBtn.TextSize = 14
+RunCodeBtn.Parent = CodeButtonBar
+
+local UseCopiedBtn = Instance.new("TextButton")
+UseCopiedBtn.Name = "UseCopiedBtn"
+UseCopiedBtn.Size = UDim2.new(0.24, 0, 1, 0)
+UseCopiedBtn.Position = UDim2.new(0.253, 0, 0, 0)
+UseCopiedBtn.Text = "Use Copied"
+UseCopiedBtn.Font = Enum.Font.SourceSans
+UseCopiedBtn.TextSize = 14
+UseCopiedBtn.Parent = CodeButtonBar
+
+local CopyRunnerCodeBtn = Instance.new("TextButton")
+CopyRunnerCodeBtn.Name = "CopyRunnerCodeBtn"
+CopyRunnerCodeBtn.Size = UDim2.new(0.24, 0, 1, 0)
+CopyRunnerCodeBtn.Position = UDim2.new(0.506, 0, 0, 0)
+CopyRunnerCodeBtn.Text = "Copy Code"
+CopyRunnerCodeBtn.Font = Enum.Font.SourceSans
+CopyRunnerCodeBtn.TextSize = 14
+CopyRunnerCodeBtn.Parent = CodeButtonBar
+
+local ClearCodeBtn = Instance.new("TextButton")
+ClearCodeBtn.Name = "ClearCodeBtn"
+ClearCodeBtn.Size = UDim2.new(0.24, 0, 1, 0)
+ClearCodeBtn.Position = UDim2.new(0.76, 0, 0, 0)
+ClearCodeBtn.Text = "Clear Code"
+ClearCodeBtn.Font = Enum.Font.SourceSans
+ClearCodeBtn.TextSize = 14
+ClearCodeBtn.Parent = CodeButtonBar
+
+-- Tab Switching
+local function switchTab(tabName)
+	currentActiveTab = tabName
+	SpyPage.Visible = (tabName == "Spy")
+	DexPage.Visible = (tabName == "Dex")
+	CodePage.Visible = (tabName == "Code")
+end
+
+SpyTabBtn.MouseButton1Click:Connect(function() switchTab("Spy") end)
+DexTabBtn.MouseButton1Click:Connect(function() switchTab("Dex") end)
+CodeTabBtn.MouseButton1Click:Connect(function() switchTab("Code") end)
+
+-- Dex Explorer Logic
+local expandedNodes = {}
+local treeRowCounter = 0
+
+local function inspectInstance(inst)
+	selectedExplorerInstance = inst
+	if not inst or not inst.Parent then
+		PropertiesBox.Text = "-- Instance no longer exists."
+		return
+	end
+
+	local attrLines = {}
+	for attrName, attrVal in pairs(inst:GetAttributes()) do
+		table.insert(attrLines, string.format("  [%s] = %s", tostring(attrName), serializeValue(attrVal)))
+	end
+
+	local info = {
+		string.format("Name: %s", inst.Name),
+		string.format("ClassName: %s", inst.ClassName),
+		string.format("FullName: game.%s", inst:GetFullName()),
+		string.format("Parent: %s", inst.Parent and inst.Parent.Name or "nil"),
+		string.format("Children: %d", #inst:GetChildren()),
+	}
+
+	if #attrLines > 0 then
+		table.insert(info, "Attributes:")
+		for _, line in ipairs(attrLines) do table.insert(info, line) end
+	end
+
+	PropertiesBox.Text = table.concat(info, "\n")
+end
+
+local rebuildExplorerTree
+
+local function matchesFilter(inst, filterText)
+	if filterText == "" then return true end
+	if string.find(inst.Name:lower(), filterText, 1, true) or string.find(inst.ClassName:lower(), filterText, 1, true) then
+		return true
+	end
+	for _, desc in ipairs(inst:GetDescendants()) do
+		if string.find(desc.Name:lower(), filterText, 1, true) or string.find(desc.ClassName:lower(), filterText, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function addTreeNode(inst, depth, filterText)
+	if not matchesFilter(inst, filterText) then return end
+
+	local children = inst:GetChildren()
+	table.sort(children, function(a, b) return a.Name:lower() < b.Name:lower() end)
+
+	treeRowCounter += 1
+	local isExpanded = (filterText ~= "") or (expandedNodes[inst] == true)
+	local prefix = #children > 0 and (isExpanded and "[-] " or "[+] ") or "    "
+
+	local rowBtn = Instance.new("TextButton")
+	rowBtn.Name = "Node_" .. treeRowCounter
+	rowBtn.Size = UDim2.new(1, -8, 0, 22)
+	rowBtn.LayoutOrder = treeRowCounter
+	rowBtn.Text = string.rep("  ", depth) .. prefix .. inst.Name .. " (" .. inst.ClassName .. ")"
+	rowBtn.TextXAlignment = Enum.TextXAlignment.Left
+	rowBtn.Font = Enum.Font.SourceSans
+	rowBtn.TextSize = 13
+	rowBtn.Parent = ExplorerTree
+
+	rowBtn.MouseButton1Click:Connect(function()
+		inspectInstance(inst)
+		if #children > 0 and filterText == "" then
+			expandedNodes[inst] = not expandedNodes[inst]
+			rebuildExplorerTree()
+		end
+	end)
+
+	if isExpanded then
+		for _, child in ipairs(children) do addTreeNode(child, depth + 1, filterText) end
+	end
+end
+
+rebuildExplorerTree = function()
+	for _, child in ipairs(ExplorerTree:GetChildren()) do
+		if child:IsA("TextButton") then child:Destroy() end
+	end
+	treeRowCounter = 0
+
+	local filterText = string.lower(SearchBox.Text or "")
+	local roots = {
+		workspace,
+		Players,
+		ReplicatedStorage,
+		LocalPlayer:FindFirstChildOfClass("PlayerGui"),
+		LocalPlayer:FindFirstChildOfClass("Backpack"),
+	}
+
+	for _, root in ipairs(roots) do
+		if root then addTreeNode(root, 0, filterText) end
+	end
+
+	ExplorerTree.CanvasSize = UDim2.new(0, 0, 0, TreeLayout.AbsoluteContentSize.Y + 6)
+end
+
+SearchBox:GetPropertyChangedSignal("Text"):Connect(rebuildExplorerTree)
+rebuildExplorerTree()
+
+DexRefreshBtn.MouseButton1Click:Connect(rebuildExplorerTree)
+
+DexCopyPathBtn.MouseButton1Click:Connect(function()
+	if selectedExplorerInstance then
+		local str = "game." .. selectedExplorerInstance:GetFullName()
+		lastCopiedString = str
+		print("[Xxspy Dex String]: " .. str)
+		if typeof(setclipboard) == "function" then setclipboard(str) end
+		PropertiesBox.Text = PropertiesBox.Text .. "\n\n-- Copied string: " .. str
+	end
+end)
+
+-- SimpleSpy-Style Logging
+local allLogEntries = {}
+
+local function refreshRemoteList()
+	local query = string.lower(RemoteSearchBox.Text or "")
+	for _, entry in ipairs(allLogEntries) do
+		if entry.button and entry.button.Parent then
+			local matches = query == "" or string.find(string.lower(entry.remote.Name), query, 1, true)
+			entry.button.Visible = matches
+		end
+	end
+	LogList.CanvasSize = UDim2.new(0, 0, 0, ListLayout.AbsoluteContentSize.Y + 4)
+end
+
+local function updateIgnoreButtonText()
+	if selectedLogEntry and ignoredRemotes[selectedLogEntry.remote] then
+		IgnoreRemoteBtn.Text = "Unignore"
+	else
+		IgnoreRemoteBtn.Text = "Ignore Remote"
+	end
+end
+
+local function addLog(remoteInstance, direction, argsString, rawArgs)
+	if isPaused then return end
+	if ignoredRemotes[remoteInstance] then return end
+
+	logCount += 1
+	local entry = {
+		id = logCount,
+		remote = remoteInstance,
+		direction = direction,
+		argsString = argsString,
+		rawArgs = rawArgs or {},
+		button = nil,
+	}
+
+	local entryBtn = Instance.new("TextButton")
+	entryBtn.Name = "Log_" .. logCount
+	entryBtn.Size = UDim2.new(1, -8, 0, 24)
+	entryBtn.LayoutOrder = logCount
+	entryBtn.Text = string.format("%s (%s)", remoteInstance.Name, remoteInstance.ClassName)
+	entryBtn.TextXAlignment = Enum.TextXAlignment.Left
+	entryBtn.Font = Enum.Font.SourceSans
+	entryBtn.TextSize = 14
+	entryBtn.Parent = LogList
+	entry.button = entryBtn
+
+	table.insert(allLogEntries, entry)
+
+	entryBtn.MouseButton1Click:Connect(function()
+		selectedLogEntry = entry
+		SpyCodeBox.Text = buildRemoteCallScript(entry)
+		updateIgnoreButtonText()
+	end)
+
+	refreshRemoteList()
+end
+
+RemoteSearchBox:GetPropertyChangedSignal("Text"):Connect(refreshRemoteList)
+
+local function saveAndOutput(label, textToCopy)
+	if not textToCopy or textToCopy == "" then return end
+	lastCopiedString = textToCopy
+	print(string.format("[Xxspy %s]: %s", label, textToCopy))
+	if typeof(setclipboard) == "function" then
+		setclipboard(textToCopy)
+	end
+end
+
+CopyCallBtn.MouseButton1Click:Connect(function()
+	local scriptText = selectedLogEntry and buildRemoteCallScript(selectedLogEntry) or SpyCodeBox.Text
+	saveAndOutput("Call", scriptText)
+	SpyCodeBox.Text = scriptText
+end)
+
+CopyPathBtn.MouseButton1Click:Connect(function()
+	if selectedLogEntry and selectedLogEntry.remote then
+		local pathStr = "game." .. selectedLogEntry.remote:GetFullName()
+		saveAndOutput("Path", pathStr)
+		SpyCodeBox.Text = pathStr
+	end
+end)
+
+CopyStrBtn.MouseButton1Click:Connect(function()
+	local targetStr = SpyCodeBox.Text
+	if targetStr == "" then return end
+	local escaped = string.format("%q", targetStr)
+	saveAndOutput("String", targetStr)
+	SpyCodeBox.Text = targetStr .. "\n\n-- Copied string ready for Code tab: " .. escaped
+end)
+
+IgnoreRemoteBtn.MouseButton1Click:Connect(function()
+	if not selectedLogEntry or not selectedLogEntry.remote then return end
+	local rem = selectedLogEntry.remote
+	if ignoredRemotes[rem] then
+		ignoredRemotes[rem] = nil
+	else
+		ignoredRemotes[rem] = true
+	end
+	updateIgnoreButtonText()
+end)
+
+-- Code Runner
+local function appendConsole(line)
+	RunnerConsoleBox.Text = RunnerConsoleBox.Text .. "\n" .. line
+	print("[Xxspy Code]: " .. line)
+end
+
+RunCodeBtn.MouseButton1Click:Connect(function()
+	local sourceCode = RunnerEditorBox.Text
+	if sourceCode == "" then
+		appendConsole("-- Nothing to run.")
+		return
+	end
+
+	RunnerConsoleBox.Text = "-- Running code..."
+	if typeof(loadstring) == "function" then
+		local compiled, compileErr = loadstring(sourceCode)
+		if not compiled then
+			appendConsole("Compile Error: " .. tostring(compileErr))
+			return
+		end
+		local ok, runErr = pcall(compiled)
+		appendConsole(ok and "Executed successfully." or ("Runtime Error: " .. tostring(runErr)))
+	else
+		appendConsole("loadstring is disabled in this environment.")
+	end
+end)
+
+UseCopiedBtn.MouseButton1Click:Connect(function()
+	if lastCopiedString ~= "" then
+		RunnerEditorBox.Text = lastCopiedString
+		appendConsole("Loaded copied string into editor.")
+	elseif SpyCodeBox.Text ~= "" then
+		RunnerEditorBox.Text = SpyCodeBox.Text
+		appendConsole("Loaded Spy box text into editor.")
+	else
+		appendConsole("No copied string available yet.")
+	end
+end)
+
+CopyRunnerCodeBtn.MouseButton1Click:Connect(function()
+	if RunnerEditorBox.Text ~= "" then
+		saveAndOutput("Code Export", RunnerEditorBox.Text)
+		appendConsole("Copied editor code.")
+	end
+end)
+
+ClearCodeBtn.MouseButton1Click:Connect(function()
+	RunnerEditorBox.Text = ""
+	RunnerConsoleBox.Text = "-- Cleared."
+end)
+
+-- Remote Hooking
+local function hookRemote(instance)
+	if hookedRemotes[instance] then return end
+	if instance:IsA("RemoteEvent") or instance:IsA("UnreliableRemoteEvent") then
+		hookedRemotes[instance] = true
+		instance.OnClientEvent:Connect(function(...)
+			local formatted, raw = formatArgs(...)
+			addLog(instance, instance.ClassName, formatted, raw)
+		end)
+	end
+end
+
+for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do hookRemote(desc) end
+ReplicatedStorage.DescendantAdded:Connect(hookRemote)
+
+-- Spy & Window Controls
+PauseBtn.MouseButton1Click:Connect(function()
+	isPaused = not isPaused
+	PauseBtn.Text = isPaused and "Resume" or "Pause"
+end)
+
+ClearSpyBtn.MouseButton1Click:Connect(function()
+	for _, child in ipairs(LogList:GetChildren()) do
+		if child:IsA("TextButton") then child:Destroy() end
+	end
+	allLogEntries = {}
+	logCount = 0
+	selectedLogEntry = nil
+	updateIgnoreButtonText()
+	LogList.CanvasSize = UDim2.new(0, 0, 0, 0)
+	SpyCodeBox.Text = "-- Logs cleared."
+end)
+
+CloseButton.MouseButton1Click:Connect(function() ScreenGui:Destroy() end)
+
+local minimized = false
+MinimizeButton.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	if minimized then
+		SpyPage.Visible = false
+		DexPage.Visible = false
+		CodePage.Visible = false
+		MainFrame.Size = UDim2.new(0, 650, 0, 26)
+	else
+		MainFrame.Size = UDim2.new(0, 650, 0, 400)
+		switchTab(currentActiveTab)
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not gameProcessed and input.KeyCode == Enum.KeyCode.RightShift then
+		MainFrame.Visible = not MainFrame.Visible
+	end
+end)
